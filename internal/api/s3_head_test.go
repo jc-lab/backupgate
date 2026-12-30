@@ -80,7 +80,7 @@ func TestS3HeadObject(t *testing.T) {
 		{name: "metadata file", method: http.MethodHead, target: "/bucket/db/.20260102T030000Z_file.meta", want: http.StatusNotFound},
 		{name: "missing object", method: http.MethodHead, target: "/bucket/db/none", want: http.StatusNotFound},
 		{name: "missing directory", method: http.MethodHead, target: "/bucket/none/file", want: http.StatusNotFound},
-		{name: "path escaping the key", method: http.MethodHead, target: "/bucket/../other/file", want: http.StatusNotFound},
+		{name: "path escaping the key", method: http.MethodHead, target: "/bucket/../other/file", want: http.StatusBadRequest},
 		{name: "storage error", method: http.MethodHead, target: "/bucket/db/file", listErr: errors.New("down"), want: http.StatusInternalServerError},
 		{name: "wrong secret", method: http.MethodHead, target: "/bucket/db/file", secret: "bad", want: http.StatusForbidden},
 		{name: "get", method: http.MethodGet, target: "/bucket/db/file", want: http.StatusMethodNotAllowed},

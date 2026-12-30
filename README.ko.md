@@ -129,6 +129,10 @@ rsync 업로드는 로컬 PC의 `ssh(1)` 또는 `rsync(1)` 바이너리를 실�
 
 rsync 업로드를 활성화하면 모든 key는 `FULLY_COMPLETE` buffer mode만 사용할 수 있습니다. 이 모드에서는 업로드 payload가 file-backed buffer에 저장되며, rsync 전송 시 별도 임시 복사본을 만들지 않고 해당 buffer 파일을 직접 사용합니다.
 
+## Key 경로
+
+`..`, `.` 또는 빈 구간(`//`)이 포함된 경로는 인증된 key와 다른 위치에 저장될 수 있으므로 400으로 거부합니다. 끝의 `/` 하나는 허용됩니다.
+
 ## HTTP 업로드
 
 ```bash

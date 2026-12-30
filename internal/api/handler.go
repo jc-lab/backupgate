@@ -7,6 +7,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 
@@ -123,6 +124,14 @@ func extractKey(r *http.Request) string {
 		key = key[1:]
 	}
 	return key
+}
+
+// isCleanKey reports whether key has no "..", "." or empty segments. Such keys
+// are normalized when stored, so they would be authenticated as one key and
+// written to another. A single trailing slash is harmless and allowed.
+func isCleanKey(key string) bool {
+	key = strings.TrimSuffix(key, "/")
+	return key == "" || path.Clean("/"+key) == "/"+key
 }
 
 // writeError writes an error response with the given status code.

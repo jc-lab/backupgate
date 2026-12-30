@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,6 +51,11 @@ func (s *S3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if _, ok := query["location"]; ok && r.Method == http.MethodGet {
 		s.getBucketLocation(w, r)
+		return
+	}
+
+	if !isCleanKey(areq.Key) {
+		writeS3Error(w, http.StatusBadRequest, "InvalidRequest", "invalid object key")
 		return
 	}
 
@@ -139,8 +143,8 @@ func (s *S3Handler) headBucket(areq *AwsRequest, w http.ResponseWriter, bucket s
 // headObject handles S3 HEAD object, describing the newest backup of the key.
 // ETag is omitted for backups stored without metadata.
 func (s *S3Handler) headObject(areq *AwsRequest, w http.ResponseWriter) {
-	// Authentication matched the raw key, so it must not resolve to another path.
-	if path.Clean("/"+areq.Key) != "/"+areq.Key {
+	// S3 treats "name/" as a different object than "name".
+	if strings.HasSuffix(areq.Key, "/") {
 		writeS3Error(w, http.StatusNotFound, "NoSuchKey", "object not found")
 		return
 	}
