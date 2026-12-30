@@ -7,6 +7,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 
@@ -92,6 +93,21 @@ func (h *Handler) authChain(key string) (*auth.Chain, bool) {
 	return chain, ok
 }
 
+// bucketAuthChains returns the auth chains of all keys that apply to bucket or
+// to anything below it.
+func (h *Handler) bucketAuthChains(bucket string) []*auth.Chain {
+	var chains []*auth.Chain
+	if chain, ok := h.authChain(bucket); ok {
+		chains = append(chains, chain)
+	}
+	for key, chain := range h.auths {
+		if strings.HasPrefix(key, bucket+"/") {
+			chains = append(chains, chain)
+		}
+	}
+	return chains
+}
+
 // acquireKeyLock acquires a per-key mutex to serialize concurrent uploads.
 func (h *Handler) acquireKeyLock(key string) *sync.Mutex {
 	val, _ := h.keyMu.LoadOrStore(key, &sync.Mutex{})
@@ -108,6 +124,14 @@ func extractKey(r *http.Request) string {
 		key = key[1:]
 	}
 	return key
+}
+
+// isCleanKey reports whether key has no "..", "." or empty segments. Such keys
+// are normalized when stored, so they would be authenticated as one key and
+// written to another. A single trailing slash is harmless and allowed.
+func isCleanKey(key string) bool {
+	key = strings.TrimSuffix(key, "/")
+	return key == "" || path.Clean("/"+key) == "/"+key
 }
 
 // writeError writes an error response with the given status code.

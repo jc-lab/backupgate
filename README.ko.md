@@ -8,6 +8,7 @@ key(path) 단위로 인증, 버퍼링, 무결성 검증, rotation 정책을 분�
 - HTTP `POST /{key}` 업로드
 - S3 호환 단일 객체 `PUT /{key}` 업로드
 - S3 multipart upload (`FULLY_COMPLETE` 모드)
+- S3 `HEAD /{key}` 객체 확인
 - Basic Auth 및 AWS Signature V4 인증
 - inline/file/htpasswd/external 인증 provider
 - SHA256 header 검증, MD5 ETag 응답, 원격 다운로드 기반 재검증
@@ -128,6 +129,10 @@ rsync 업로드는 로컬 PC의 `ssh(1)` 또는 `rsync(1)` 바이너리를 실�
 
 rsync 업로드를 활성화하면 모든 key는 `FULLY_COMPLETE` buffer mode만 사용할 수 있습니다. 이 모드에서는 업로드 payload가 file-backed buffer에 저장되며, rsync 전송 시 별도 임시 복사본을 만들지 않고 해당 buffer 파일을 직접 사용합니다.
 
+## Key 경로
+
+`..`, `.` 또는 빈 구간(`//`)이 포함된 경로는 인증된 key와 다른 위치에 저장될 수 있으므로 400으로 거부합니다. 끝의 `/` 하나는 허용됩니다.
+
 ## HTTP 업로드
 
 ```bash
@@ -149,6 +154,10 @@ aws --endpoint-url http://localhost:9000 s3 cp backup.tar.zst s3://backupgate/db
 ```
 
 단일 포트 header mode에서는 `Authorization: AWS4-HMAC-SHA256 ...` 요청은 S3로, 그 외 요청은 HTTP API로 라우팅됩니다.
+
+`HEAD` 요청은 같은 key로 저장된 가장 최근 백업의 크기(`Content-Length`)와 수정 시각(`Last-Modified`)을 반환하며, 없으면 404를 반환합니다. 업로드가 진행 중인 파일은 제외됩니다. `ETag`는 업로드 응답과 같은 MD5이며, 메타 파일이 없는 백업에는 포함되지 않습니다. 객체 다운로드(`GET`)는 지원하지 않습니다.
+
+bucket은 key의 첫 번째 경로입니다. bucket 단위 `HEAD`는 그 bucket이나 하위 key가 설정되어 있고 해당 key의 인증 정보로 서명했으면 200을 반환합니다. `default` key가 있으면 모든 bucket이 존재하는 것으로 봅니다. 설정에 없는 bucket은 404, 인증 실패는 403입니다. 원격 스토리지에 디렉터리가 있는지는 확인하지 않습니다.
 
 bucket location 요청은 호환성을 위해 dummy location을 반환합니다.
 
@@ -213,6 +222,14 @@ auth:
 ```text
 db/20260429T121530Z_production-daily.sql.zst
 ```
+
+각 백업 옆에는 크기, SHA256, MD5 등을 담은 JSON 메타 파일이 저장됩니다. `HEAD`의 `ETag`는 이 파일에서 읽습니다.
+
+```text
+{dir of key}/.20060102T150405Z_{filename}.meta
+```
+
+메타 파일은 API로 조회하거나 덮어쓸 수 없으며, rotation이 백업을 삭제할 때 함께 삭제됩니다. 메타 파일 저장에 실패해도 업로드는 성공으로 처리되고 경고 로그가 남습니다.
 
 rotation은 파일명 앞의 timestamp(`20060102T150405Z`)가 있는 파일만 대상으로 하며, 그 timestamp를 기준으로 정렬합니다. timestamp가 없는 파일은 rotation 대상에서 제외됩니다.
 

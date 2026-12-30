@@ -12,8 +12,12 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"log/slog"
+	"maps"
+	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jc-lab/backupgate/internal/buffer"
@@ -46,6 +50,10 @@ type Pipeline struct {
 	backend    storage.Backend
 	rotMgr     *rotation.Manager
 	maxRetries int
+	inFlight   sync.Map // remote paths being uploaded or verified
+
+	lastUploadMu sync.Mutex
+	lastUpload   map[string]time.Time // key -> timestamp of its latest storage path
 }
 
 // NewPipeline creates a new upload pipeline.
@@ -61,6 +69,7 @@ func NewPipeline(
 		backend:    backend,
 		rotMgr:     rotMgr,
 		maxRetries: 1,
+		lastUpload: make(map[string]time.Time),
 	}
 }
 
@@ -93,6 +102,54 @@ func (p *Pipeline) HealthCheck(ctx context.Context) error {
 	return p.backend.HealthCheck(ctx)
 }
 
+// StoredBackup describes a backup on the storage.
+type StoredBackup struct {
+	storage.Entry
+	Metadata *BackupMetadata // nil if none is available
+}
+
+// Stat returns the newest stored backup for key, or os.ErrNotExist if there is none.
+// Uploads still in progress are ignored, since their remote file is incomplete.
+func (p *Pipeline) Stat(ctx context.Context, key string) (*StoredBackup, error) {
+	dir := rotationDir(key)
+	filename := path.Base(key)
+
+	// Also remember uploads that finish while listing: the listed size may be partial.
+	uploading := map[string]bool{}
+	p.inFlight.Range(func(remotePath, _ any) bool {
+		uploading[remotePath.(string)] = true
+		return true
+	})
+	entries, err := p.backend.List(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+
+	var newest *storage.Entry
+	var newestTime time.Time
+	for _, e := range entries {
+		ts, name, ok := rotation.ParseName(e.Name)
+		if e.IsDir || !ok || name != filename {
+			continue
+		}
+		remotePath := path.Join(dir, e.Name)
+		if _, ok := p.inFlight.Load(remotePath); ok || uploading[remotePath] {
+			continue
+		}
+		if newest == nil || ts.After(newestTime) {
+			newest, newestTime = &e, ts
+		}
+	}
+	if newest == nil {
+		return nil, os.ErrNotExist
+	}
+	meta, err := p.loadMetadata(ctx, path.Join(dir, newest.Name), newest.Size)
+	if err != nil {
+		return nil, err
+	}
+	return &StoredBackup{Entry: *newest, Metadata: meta}, nil
+}
+
 // processFullyImmediately: receive + hash + buffer + upload in parallel.
 // On disconnect, resume from buffer offset. On verification failure, re-upload from buffer (once).
 func (p *Pipeline) processFullyImmediately(ctx context.Context, key string, keyCfg *config.KeyConfig, body reader.UploadReader, meta UploadMetadata) (*UploadResult, error) {
@@ -108,13 +165,17 @@ func (p *Pipeline) processFullyComplete(ctx context.Context, key string, keyCfg 
 // processOff: receive + hash + stream directly to storage via sliding window.
 // On disconnect, retry from sliding window if offset is available. On verification failure, return error.
 func (p *Pipeline) processOff(ctx context.Context, key string, keyCfg *config.KeyConfig, body reader.UploadReader, meta UploadMetadata) (*UploadResult, error) {
-	remotePath := generateStoragePath(key)
+	remotePath := p.newStoragePath(key)
+	p.inFlight.Store(remotePath, struct{}{})
+	defer p.inFlight.Delete(remotePath)
 	hashingBody := newHashingUploadReader(body)
 	if err := p.backend.Upload(ctx, remotePath, hashingBody, meta.ContentLength); err != nil {
+		p.removeFailedUpload(ctx, remotePath)
 		return nil, err
 	}
 	sha := hashingBody.SHA256()
 	if meta.ExpectedSHA256 != "" && !strings.EqualFold(meta.ExpectedSHA256, sha) {
+		p.removeFailedUpload(ctx, remotePath)
 		return nil, fmt.Errorf("%w: expected %s, got %s", ErrVerificationFailed, meta.ExpectedSHA256, sha)
 	}
 
@@ -131,30 +192,41 @@ func (p *Pipeline) processOff(ctx context.Context, key string, keyCfg *config.Ke
 		}
 	}
 
-	if err := p.applyRotation(ctx, rotationDir(key), keyCfg); err != nil {
-		return nil, err
-	}
-	return &UploadResult{
+	result := &UploadResult{
 		Key:         key,
 		Size:        hashingBody.Size(),
 		SHA256:      sha,
 		MD5:         hashingBody.MD5(),
 		StoragePath: remotePath,
 		Verified:    verified,
-	}, nil
+	}
+	p.saveMetadata(ctx, result)
+	if err := p.applyRotation(ctx, rotationDir(key), keyCfg); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
-// generateStoragePath creates the remote path for the backup file.
+// newStoragePath creates the remote path for the backup file.
 // Format: {dir of key}/{timestamp}_{filename}
-func generateStoragePath(key string) string {
+//
+// Timestamps have one-second resolution, so an upload following another of the
+// same key within a second gets the next free one. Sharing a path would let it
+// overwrite the earlier backup, or delete it when failing.
+func (p *Pipeline) newStoragePath(key string) string {
 	cleanKey := strings.Trim(path.Clean("/"+key), "/")
-	ts := time.Now().UTC().Format("20060102T150405Z")
-	filename := path.Base(cleanKey)
-	dir := rotationDir(cleanKey)
-	if dir == "." {
-		return ts + "_" + filename
+	now := time.Now().UTC().Truncate(time.Second)
+	ts := now
+
+	p.lastUploadMu.Lock()
+	if last, ok := p.lastUpload[cleanKey]; ok && !ts.After(last) {
+		ts = last.Add(time.Second)
 	}
-	return path.Join(dir, ts+"_"+filename)
+	maps.DeleteFunc(p.lastUpload, func(_ string, t time.Time) bool { return t.Before(now) })
+	p.lastUpload[cleanKey] = ts
+	p.lastUploadMu.Unlock()
+
+	return path.Join(rotationDir(cleanKey), ts.Format("20060102T150405Z")+"_"+path.Base(cleanKey))
 }
 
 func rotationDir(key string) string {
@@ -187,6 +259,8 @@ func (p *Pipeline) uploadWithRetry(ctx context.Context, remotePath string, r rea
 
 // verifyAndRetransmit verifies the upload and retransmits from buffer if hash mismatches.
 // Only applicable when verification is enabled and buffer is available.
+// The remote file is removed once its content is known to be bad. It is kept when
+// verification could not read it back, because the file itself may be intact.
 func (p *Pipeline) verifyAndRetransmit(ctx context.Context, remotePath string, expectedHash string, r reader.UploadReader, size int64) (bool, error) {
 	if expectedHash == "" {
 		return false, nil
@@ -199,15 +273,35 @@ func (p *Pipeline) verifyAndRetransmit(ctx context.Context, remotePath string, e
 	}
 
 	if _, ok := r.(io.Seeker); !ok {
+		p.removeFailedUpload(ctx, remotePath)
 		return false, ErrVerificationFailed
 	}
 	if err := p.backend.Upload(ctx, remotePath, r, size); err != nil {
+		p.removeFailedUpload(ctx, remotePath)
 		return false, fmt.Errorf("retransmitting after verification failure: %w", err)
 	}
 	if err := verifier.Verify(ctx, remotePath, expectedHash); err != nil {
+		if errors.Is(err, ErrVerificationFailed) {
+			p.removeFailedUpload(ctx, remotePath)
+		}
 		return false, err
 	}
 	return true, nil
+}
+
+// removeFailedUpload deletes the partial or corrupt file left by a failed upload,
+// so that it is not mistaken for a backup or counted by rotation.
+// It is best effort: failures are logged and the upload error stays the reported one.
+func (p *Pipeline) removeFailedUpload(ctx context.Context, remotePath string) {
+	// The request may already be canceled, which is a common reason for the failure.
+	err := p.backend.Delete(context.WithoutCancel(ctx), remotePath)
+	switch {
+	case err == nil:
+		slog.Info("removed failed upload", "path", remotePath)
+	case errors.Is(err, os.ErrNotExist):
+	default:
+		slog.Warn("failed to remove failed upload", "path", remotePath, "error", err)
+	}
 }
 
 // applyRotation runs the rotation policy after a successful upload.
@@ -234,12 +328,15 @@ func (p *Pipeline) processBuffered(ctx context.Context, key string, keyCfg *conf
 		return nil, fmt.Errorf("%w: expected %s, got %s", ErrVerificationFailed, meta.ExpectedSHA256, digests.SHA256)
 	}
 
-	remotePath := generateStoragePath(key)
+	remotePath := p.newStoragePath(key)
+	p.inFlight.Store(remotePath, struct{}{})
+	defer p.inFlight.Delete(remotePath)
 	size := body.Size()
 	if meta.ContentLength >= 0 && meta.ContentLength > size {
 		size = meta.ContentLength
 	}
 	if err := p.uploadWithRetry(ctx, remotePath, body, size); err != nil {
+		p.removeFailedUpload(ctx, remotePath)
 		return nil, err
 	}
 
@@ -255,17 +352,19 @@ func (p *Pipeline) processBuffered(ctx context.Context, key string, keyCfg *conf
 		}
 	}
 
-	if err := p.applyRotation(ctx, rotationDir(key), keyCfg); err != nil {
-		return nil, err
-	}
-	return &UploadResult{
+	result := &UploadResult{
 		Key:         key,
 		Size:        size,
 		SHA256:      digests.SHA256,
 		MD5:         digests.MD5,
 		StoragePath: remotePath,
 		Verified:    verified,
-	}, nil
+	}
+	p.saveMetadata(ctx, result)
+	if err := p.applyRotation(ctx, rotationDir(key), keyCfg); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 type payloadDigests struct {

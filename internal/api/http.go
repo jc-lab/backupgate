@@ -38,6 +38,10 @@ func (h *HTTPHandler) postUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing upload key")
 		return
 	}
+	if !isCleanKey(key) {
+		writeError(w, http.StatusBadRequest, "invalid upload key")
+		return
+	}
 	attemptUser, _, _ := r.BasicAuth()
 	username, err := h.handler.authenticate(r, key)
 	if err != nil {

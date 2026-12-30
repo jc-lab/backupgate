@@ -44,8 +44,10 @@ func (m *Manager) Apply(ctx context.Context, backend storage.Backend, key string
 		return err
 	}
 
+	names := make(map[string]bool, len(entries))
 	var files []storage.Entry
 	for _, e := range entries {
+		names[e.Name] = true
 		if e.IsDir {
 			continue
 		}
@@ -64,6 +66,13 @@ func (m *Manager) Apply(ctx context.Context, backend storage.Backend, key string
 	toDelete := m.selectForDeletion(files, policy)
 
 	for _, entry := range toDelete {
+		// Metadata goes first: if the backup then fails to delete, the next run
+		// still finds it, while orphaned metadata would stay forever.
+		if meta := MetadataName(entry.Name); names[meta] {
+			if err := backend.Delete(ctx, key+"/"+meta); err != nil {
+				return err
+			}
+		}
 		remotePath := key + "/" + entry.Name
 		if err := backend.Delete(ctx, remotePath); err != nil {
 			return err
@@ -92,15 +101,28 @@ func (m *Manager) selectForDeletion(files []storage.Entry, policy Policy) []stor
 }
 
 func parseTimestamp(name string) (time.Time, bool) {
-	prefix, _, ok := strings.Cut(name, "_")
+	ts, _, ok := ParseName(name)
+	return ts, ok
+}
+
+// MetadataName returns the name of the metadata file of a stored backup.
+// It has no timestamp prefix, while every uploaded file gets one, so clients can
+// neither overwrite it nor find it as a backup.
+func MetadataName(name string) string {
+	return "." + name + ".meta"
+}
+
+// ParseName splits a stored backup name, {timestamp}_{filename}, into its parts.
+func ParseName(name string) (ts time.Time, filename string, ok bool) {
+	prefix, filename, ok := strings.Cut(name, "_")
 	if !ok {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
 	ts, err := time.Parse("20060102T150405Z", prefix)
 	if err != nil {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
-	return ts, true
+	return ts, filename, true
 }
 
 func isNotExist(err error) bool {
