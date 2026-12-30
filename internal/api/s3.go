@@ -109,7 +109,7 @@ func (s *S3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // headObject handles S3 HEAD object, describing the newest backup of the key.
-// ETag is omitted because the MD5 of stored files is not kept.
+// ETag is omitted for backups stored without metadata.
 func (s *S3Handler) headObject(areq *AwsRequest, w http.ResponseWriter) {
 	// Authentication matched the raw key, so it must not resolve to another path.
 	if path.Clean("/"+areq.Key) != "/"+areq.Key {
@@ -128,6 +128,9 @@ func (s *S3Handler) headObject(areq *AwsRequest, w http.ResponseWriter) {
 
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
+	if entry.Metadata != nil {
+		w.Header().Set("ETag", `"`+entry.Metadata.MD5+`"`)
+	}
 	w.Header().Set("Last-Modified", entry.ModTime.UTC().Format(http.TimeFormat))
 	w.WriteHeader(http.StatusOK)
 }

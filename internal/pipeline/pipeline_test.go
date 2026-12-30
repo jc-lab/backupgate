@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jc-lab/backupgate/internal/buffer"
 	"github.com/jc-lab/backupgate/internal/config"
 	"github.com/jc-lab/backupgate/internal/reader"
 	"github.com/jc-lab/backupgate/internal/rotation"
@@ -27,6 +28,7 @@ type fakeBackend struct {
 	uploadErr   error
 	downloadErr error
 	deleteErr   error
+	metaErr     error
 	corrupt     bool
 }
 
@@ -38,6 +40,9 @@ func (b *fakeBackend) Upload(_ context.Context, p string, r reader.UploadReader,
 	b.files[p] = nil
 	if b.uploadErr != nil {
 		return b.uploadErr
+	}
+	if b.metaErr != nil && strings.HasSuffix(p, ".meta") {
+		return b.metaErr
 	}
 	data, err := io.ReadAll(r)
 	if err != nil {
@@ -58,7 +63,11 @@ func (b *fakeBackend) Download(_ context.Context, p string) (io.ReadCloser, erro
 	if b.downloadErr != nil {
 		return nil, b.downloadErr
 	}
-	return io.NopCloser(bytes.NewReader(b.files[p])), nil
+	data, ok := b.files[p]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
 func (b *fakeBackend) Delete(ctx context.Context, p string) error {
@@ -109,7 +118,9 @@ func TestProcessRemovesFailedUpload(t *testing.T) {
 		wantErr   error
 		wantFiles int
 	}{
-		{name: "buffered success", mode: config.BufferModeFullyComplete, verify: true, wantFiles: 1},
+		{name: "buffered success", mode: config.BufferModeFullyComplete, verify: true, wantFiles: 2},
+		{name: "metadata error keeps the backup", mode: config.BufferModeFullyComplete, backend: fakeBackend{metaErr: errWrite}, wantFiles: 1},
+		{name: "streaming success", mode: config.BufferModeOff, wantFiles: 2},
 		{name: "buffered upload error", mode: config.BufferModeFullyComplete, backend: fakeBackend{uploadErr: errWrite}, wantErr: errWrite},
 		{name: "canceled request", mode: config.BufferModeFullyComplete, backend: fakeBackend{uploadErr: errWrite}, canceled: true, wantErr: errWrite},
 		{name: "delete error keeps upload error", mode: config.BufferModeFullyComplete, backend: fakeBackend{uploadErr: errWrite, deleteErr: errors.New("delete failed")}, wantErr: errWrite, wantFiles: 1},
@@ -126,7 +137,7 @@ func TestProcessRemovesFailedUpload(t *testing.T) {
 			cfg := &config.Config{Keys: map[string]config.KeyConfig{
 				"db": {BufferMode: tt.mode, Verification: tt.verify},
 			}}
-			p := NewPipeline(cfg, nil, &backend, rotation.NewManager())
+			p := NewPipeline(cfg, buffer.NewManager(config.BufferConfig{TmpDir: t.TempDir()}), &backend, rotation.NewManager())
 
 			var body reader.UploadReader = seekableReader{bytes.NewReader([]byte("payload"))}
 			if tt.mode == config.BufferModeOff {
@@ -179,4 +190,80 @@ func TestStat(t *testing.T) {
 	check("db/a_b.bin", "20260102T000000Z_a_b.bin")
 	p.inFlight.Store("db/20260104T000000Z_b.bin", struct{}{})
 	check("db/b.bin", "")
+}
+
+func TestMetadata(t *testing.T) {
+	backend := &fakeBackend{files: map[string][]byte{}}
+	cfg := &config.Config{Keys: map[string]config.KeyConfig{"db": {BufferMode: config.BufferModeFullyComplete}}}
+	p := NewPipeline(cfg, buffer.NewManager(config.BufferConfig{TmpDir: t.TempDir()}), backend, rotation.NewManager())
+	upload := func(key, body string) *UploadResult {
+		t.Helper()
+		result, err := p.Process(t.Context(), key, seekableReader{bytes.NewReader([]byte(body))}, UploadMetadata{ContentLength: int64(len(body))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+
+	result := upload("db/file", "payload")
+	stat, err := p.Stat(t.Context(), "db/file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := stat.Metadata; m == nil || m.MD5 != result.MD5 || m.SHA256 != result.SHA256 || m.Size != 7 || m.Key != "db/file" {
+		t.Fatalf("metadata = %+v, want that of %+v", m, result)
+	}
+
+	// Clients can neither see the metadata file nor overwrite it.
+	metaPath := metadataPath(result.StoragePath)
+	saved := string(backend.files[metaPath])
+	if saved == "" {
+		t.Fatalf("no metadata at %s", metaPath)
+	}
+	if _, err := p.Stat(t.Context(), metaPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Stat(metadata) error = %v, want os.ErrNotExist", err)
+	}
+	upload(metaPath, "forged")
+	if got := string(backend.files[metaPath]); got != saved {
+		t.Fatalf("metadata was overwritten: %q", got)
+	}
+
+	for _, bad := range []string{"not json", `{"size":1,"md5":"x"}`} {
+		backend.files[metaPath] = []byte(bad)
+		if stat, err := p.Stat(t.Context(), "db/file"); err != nil || stat.Metadata != nil {
+			t.Fatalf("Stat with metadata %q = %+v, %v, want no metadata", bad, stat, err)
+		}
+	}
+	backend.downloadErr = errors.New("connection lost")
+	if _, err := p.Stat(t.Context(), "db/file"); err == nil {
+		t.Fatal("Stat hid a metadata read error")
+	}
+}
+
+func TestFailedUploadKeepsBackupFromSameSecond(t *testing.T) {
+	backend := &fakeBackend{files: map[string][]byte{}}
+	cfg := &config.Config{Keys: map[string]config.KeyConfig{"db": {BufferMode: config.BufferModeFullyComplete}}}
+	p := NewPipeline(cfg, buffer.NewManager(config.BufferConfig{TmpDir: t.TempDir()}), backend, rotation.NewManager())
+	upload := func(body string) (*UploadResult, error) {
+		return p.Process(t.Context(), "db/file", seekableReader{bytes.NewReader([]byte(body))}, UploadMetadata{ContentLength: int64(len(body))})
+	}
+
+	first, err := upload("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := upload("second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend.uploadErr = errWrite
+	if _, err := upload("third"); !errors.Is(err, errWrite) {
+		t.Fatalf("third upload error = %v, want %v", err, errWrite)
+	}
+	if string(backend.files[first.StoragePath]) != "first" || string(backend.files[second.StoragePath]) != "second" {
+		t.Fatalf("earlier backups were lost: %v", backend.files)
+	}
+	if stat, err := p.Stat(t.Context(), "db/file"); err != nil || stat.Name != path.Base(second.StoragePath) {
+		t.Fatalf("Stat = %+v, %v, want %s", stat, err, second.StoragePath)
+	}
 }

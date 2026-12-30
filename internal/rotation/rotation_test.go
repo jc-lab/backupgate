@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 	"time"
 
@@ -56,6 +57,25 @@ func TestApplyIgnoresNonTimestampedFilesForAge(t *testing.T) {
 	}
 	if backend.deleted[0] != "db/20260401T120000Z_backup.sql.zst" {
 		t.Fatalf("deleted[0] = %q, want timestamped file", backend.deleted[0])
+	}
+}
+
+func TestApplyDeletesMetadataWithBackup(t *testing.T) {
+	backend := &recordingBackend{
+		entries: []storage.Entry{
+			{Name: ".20260429T120000Z_a.meta"},
+			{Name: "20260429T120000Z_a"},
+			{Name: ".20260428T120000Z_a.meta"},
+			{Name: "20260428T120000Z_a"},
+			{Name: "20260427T120000Z_a"},
+		},
+	}
+	if err := NewManager().Apply(context.Background(), backend, "db", Policy{MaxCount: 1}); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	want := []string{"db/.20260428T120000Z_a.meta", "db/20260428T120000Z_a", "db/20260427T120000Z_a"}
+	if !slices.Equal(backend.deleted, want) {
+		t.Fatalf("deleted = %v, want %v", backend.deleted, want)
 	}
 }
 

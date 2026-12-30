@@ -151,7 +151,7 @@ aws --endpoint-url http://localhost:9000 s3 cp backup.tar.zst s3://backupgate/db
 
 단일 포트 header mode에서는 `Authorization: AWS4-HMAC-SHA256 ...` 요청은 S3로, 그 외 요청은 HTTP API로 라우팅됩니다.
 
-`HEAD` 요청은 같은 key로 저장된 가장 최근 백업의 크기(`Content-Length`)와 수정 시각(`Last-Modified`)을 반환하며, 없으면 404를 반환합니다. 업로드가 진행 중인 파일은 제외됩니다. 원본 MD5를 보관하지 않으므로 `ETag`는 포함되지 않습니다. 객체 다운로드(`GET`)와 bucket 단위 `HEAD`는 지원하지 않습니다.
+`HEAD` 요청은 같은 key로 저장된 가장 최근 백업의 크기(`Content-Length`)와 수정 시각(`Last-Modified`)을 반환하며, 없으면 404를 반환합니다. 업로드가 진행 중인 파일은 제외됩니다. `ETag`는 업로드 응답과 같은 MD5이며, 메타 파일이 없는 백업에는 포함되지 않습니다. 객체 다운로드(`GET`)와 bucket 단위 `HEAD`는 지원하지 않습니다.
 
 bucket location 요청은 호환성을 위해 dummy location을 반환합니다.
 
@@ -216,6 +216,14 @@ auth:
 ```text
 db/20260429T121530Z_production-daily.sql.zst
 ```
+
+각 백업 옆에는 크기, SHA256, MD5 등을 담은 JSON 메타 파일이 저장됩니다. `HEAD`의 `ETag`는 이 파일에서 읽습니다.
+
+```text
+{dir of key}/.20060102T150405Z_{filename}.meta
+```
+
+메타 파일은 API로 조회하거나 덮어쓸 수 없으며, rotation이 백업을 삭제할 때 함께 삭제됩니다. 메타 파일 저장에 실패해도 업로드는 성공으로 처리되고 경고 로그가 남습니다.
 
 rotation은 파일명 앞의 timestamp(`20060102T150405Z`)가 있는 파일만 대상으로 하며, 그 timestamp를 기준으로 정렬합니다. timestamp가 없는 파일은 rotation 대상에서 제외됩니다.
 

@@ -8,9 +8,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,11 +23,20 @@ import (
 	"github.com/jc-lab/backupgate/internal/storage"
 )
 
-// listBackend supports only List, which is all HEAD needs.
+// listBackend supports List and Download, which is all HEAD needs.
 type listBackend struct {
 	storage.Backend
 	dirs map[string][]storage.Entry
+	meta map[string]string
 	err  error
+}
+
+func (b *listBackend) Download(_ context.Context, p string) (io.ReadCloser, error) {
+	data, ok := b.meta[p]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return io.NopCloser(strings.NewReader(data)), nil
 }
 
 func (b *listBackend) List(_ context.Context, dir string) ([]storage.Entry, error) {
@@ -55,14 +66,18 @@ func signedRequest(method, target, secret string) *http.Request {
 func TestS3HeadObject(t *testing.T) {
 	modTime := time.Date(2026, 1, 2, 12, 0, 0, 0, time.FixedZone("KST", 9*3600))
 	entry := storage.Entry{Name: "20260102T030000Z_file", Size: 1234, ModTime: modTime}
-	dirs := map[string][]storage.Entry{"bucket/db": {entry}, "other": {entry}}
+	dirs := map[string][]storage.Entry{"bucket/db": {entry}, "other": {entry}, "bucket/old": {entry}}
+	meta := map[string]string{"bucket/db/.20260102T030000Z_file.meta": `{"size":1234,"md5":"abc"}`}
 
 	tests := []struct {
 		name, method, target, secret string
+		etag                         string
 		listErr                      error
 		want                         int
 	}{
-		{name: "found", method: http.MethodHead, target: "/bucket/db/file", want: http.StatusOK},
+		{name: "found", method: http.MethodHead, target: "/bucket/db/file", etag: `"abc"`, want: http.StatusOK},
+		{name: "without metadata", method: http.MethodHead, target: "/bucket/old/file", want: http.StatusOK},
+		{name: "metadata file", method: http.MethodHead, target: "/bucket/db/.20260102T030000Z_file.meta", want: http.StatusNotFound},
 		{name: "missing object", method: http.MethodHead, target: "/bucket/db/none", want: http.StatusNotFound},
 		{name: "missing directory", method: http.MethodHead, target: "/bucket/none/file", want: http.StatusNotFound},
 		{name: "path escaping the key", method: http.MethodHead, target: "/bucket/../other/file", want: http.StatusNotFound},
@@ -75,7 +90,7 @@ func TestS3HeadObject(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &config.Config{Keys: map[string]config.KeyConfig{"bucket": {}}}
 			chain := auth.NewChain(auth.NewInlineProvider([]struct{ Username, Password string }{{"user", "secret"}}))
-			p := pipeline.NewPipeline(cfg, nil, &listBackend{dirs: dirs, err: tt.listErr}, rotation.NewManager())
+			p := pipeline.NewPipeline(cfg, nil, &listBackend{dirs: dirs, meta: meta, err: tt.listErr}, rotation.NewManager())
 			h := NewHandler(cfg, p, map[string]*auth.Chain{"bucket": chain})
 			if tt.secret == "" {
 				tt.secret = "secret"
@@ -94,6 +109,9 @@ func TestS3HeadObject(t *testing.T) {
 			}
 			if got := rec.Header().Get("Last-Modified"); got != "Fri, 02 Jan 2026 03:00:00 GMT" {
 				t.Errorf("Last-Modified = %q", got)
+			}
+			if got := rec.Header().Get("ETag"); got != tt.etag {
+				t.Errorf("ETag = %q, want %q", got, tt.etag)
 			}
 			if rec.Body.Len() != 0 {
 				t.Errorf("HEAD response has a body: %q", rec.Body)
