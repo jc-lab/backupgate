@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/gokrazy/rsync/rsyncclient"
 	"github.com/jc-lab/backupgate/internal/config"
@@ -71,7 +72,7 @@ func (b *RsyncUploader) ResumeUpload(ctx context.Context, remotePath string, r r
 }
 
 func (b *RsyncUploader) runRsyncOverSSH(ctx context.Context, remotePath string, paths []string) error {
-	var stderr bytes.Buffer
+	var stderr stderrBuffer
 
 	client, err := rsyncclient.New([]string{}, rsyncclient.WithSender(), rsyncclient.WithStderr(&stderr))
 	if err != nil {
@@ -133,7 +134,7 @@ func (b *RsyncUploader) rsyncDo(ctx context.Context, stderr io.Writer, args []st
 		return fmt.Errorf("starting remote rsync: %w", err)
 	}
 
-	c := &sshReadWriter{Reader: stdout, Writer: stdin}
+	c := &sshReadWriter{Reader: stdout, Writer: stdin, Closer: session}
 
 	done := make(chan error, 1)
 	go func() {
@@ -157,14 +158,42 @@ func (b *RsyncUploader) rsyncDo(ctx context.Context, stderr io.Writer, args []st
 		session.Close()
 		return ctx.Err()
 	case err := <-done:
+		// Cancellation also aborts the transfer, so both cases can be ready.
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return err
 	}
 }
 
+// sshReadWriter is the rsync connection over an SSH session. The rsync client
+// closes it only to abort a canceled transfer, so Close ends the whole session.
 type sshReadWriter struct {
 	io.Reader
 	io.Writer
+	io.Closer
 }
+
+// stderrBuffer collects messages from both the local rsync client and the
+// remote process, which write concurrently.
+type stderrBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *stderrBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *stderrBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *stderrBuffer) Close() error { return nil }
 
 func remoteRsyncCommand(args []string) string {
 	parts := make([]string, 0, len(args)+1)
