@@ -5,6 +5,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/jc-lab/backupgate/internal/config"
 	"github.com/jc-lab/backupgate/internal/reader"
 	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
 )
 
 // SFTPBackend implements Backend using the SFTP protocol.
@@ -98,20 +100,31 @@ func (b *SFTPBackend) ResumeUpload(ctx context.Context, remotePath string, r rea
 }
 
 // Download reads the remote file for verification.
+// The returned reader owns the SFTP connection and releases it on Close.
 func (b *SFTPBackend) Download(ctx context.Context, remotePath string) (io.ReadCloser, error) {
-	var out io.ReadCloser
-	err := b.withClient(func(client *sftp.Client) error {
-		f, err := client.Open(b.remotePath(remotePath))
-		if err != nil {
-			return fmt.Errorf("opening remote file: %w", err)
-		}
-		out = f
-		return nil
-	})
+	_ = ctx
+	conn, err := b.connect()
 	if err != nil {
 		return nil, err
 	}
-	return out, nil
+	f, err := conn.Open(b.remotePath(remotePath))
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("opening remote file: %w", err)
+	}
+	return &sftpDownload{File: f, conn: conn}, nil
+}
+
+// sftpDownload is a remote file that keeps its connection open while it is read.
+type sftpDownload struct {
+	*sftp.File
+	conn *sftpConn
+}
+
+func (d *sftpDownload) Close() error {
+	err := d.File.Close()
+	d.conn.Close()
+	return err
 }
 
 // Delete removes a file from the remote path.
@@ -213,7 +226,17 @@ func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) error {
 	}
 }
 
-func (b *SFTPBackend) withClient(fn func(client *sftp.Client) error) error {
+// sftpConn is an SFTP client together with the SSH connection it runs on.
+type sftpConn struct {
+	*sftp.Client
+	ssh *ssh.Client
+}
+
+func (c *sftpConn) Close() error {
+	return errors.Join(c.Client.Close(), c.ssh.Close())
+}
+
+func (b *SFTPBackend) connect() (*sftpConn, error) {
 	sshClient, err := sshConnect(&sshConnectInfo{
 		Host:     b.cfg.Host,
 		Username: b.cfg.Username,
@@ -221,15 +244,22 @@ func (b *SFTPBackend) withClient(fn func(client *sftp.Client) error) error {
 		KeyFile:  b.cfg.KeyFile,
 	})
 	if err != nil {
-		return fmt.Errorf("connecting SSH: %w", err)
+		return nil, fmt.Errorf("connecting SSH: %w", err)
 	}
-	defer sshClient.Close()
-
 	client, err := sftp.NewClient(sshClient)
 	if err != nil {
-		return fmt.Errorf("creating SFTP client: %w", err)
+		sshClient.Close()
+		return nil, fmt.Errorf("creating SFTP client: %w", err)
 	}
-	defer client.Close()
+	return &sftpConn{Client: client, ssh: sshClient}, nil
+}
 
-	return fn(client)
+func (b *SFTPBackend) withClient(fn func(client *sftp.Client) error) error {
+	conn, err := b.connect()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	return fn(conn.Client)
 }
