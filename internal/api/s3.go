@@ -13,7 +13,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -97,7 +100,36 @@ func (s *S3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeS3Error(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "only PUT is supported for single uploads")
+	if _, object, _ := strings.Cut(areq.Key, "/"); r.Method == http.MethodHead && object != "" {
+		s.headObject(areq, w)
+		return
+	}
+
+	writeS3Error(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "only PUT and HEAD are supported for objects")
+}
+
+// headObject handles S3 HEAD object, describing the newest backup of the key.
+// ETag is omitted because the MD5 of stored files is not kept.
+func (s *S3Handler) headObject(areq *AwsRequest, w http.ResponseWriter) {
+	// Authentication matched the raw key, so it must not resolve to another path.
+	if path.Clean("/"+areq.Key) != "/"+areq.Key {
+		writeS3Error(w, http.StatusNotFound, "NoSuchKey", "object not found")
+		return
+	}
+	entry, err := s.handler.pipeline.Stat(areq.Context(), areq.Key)
+	if errors.Is(err, os.ErrNotExist) {
+		writeS3Error(w, http.StatusNotFound, "NoSuchKey", "object not found")
+		return
+	}
+	if err != nil {
+		writeS3Error(w, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(entry.Size, 10))
+	w.Header().Set("Last-Modified", entry.ModTime.UTC().Format(http.TimeFormat))
+	w.WriteHeader(http.StatusOK)
 }
 
 // putObject handles S3 PUT object (single upload).

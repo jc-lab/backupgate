@@ -92,15 +92,21 @@ func (m *Manager) selectForDeletion(files []storage.Entry, policy Policy) []stor
 }
 
 func parseTimestamp(name string) (time.Time, bool) {
-	prefix, _, ok := strings.Cut(name, "_")
+	ts, _, ok := ParseName(name)
+	return ts, ok
+}
+
+// ParseName splits a stored backup name, {timestamp}_{filename}, into its parts.
+func ParseName(name string) (ts time.Time, filename string, ok bool) {
+	prefix, filename, ok := strings.Cut(name, "_")
 	if !ok {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
 	ts, err := time.Parse("20060102T150405Z", prefix)
 	if err != nil {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
-	return ts, true
+	return ts, filename, true
 }
 
 func isNotExist(err error) bool {

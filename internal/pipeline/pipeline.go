@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jc-lab/backupgate/internal/buffer"
@@ -48,6 +49,7 @@ type Pipeline struct {
 	backend    storage.Backend
 	rotMgr     *rotation.Manager
 	maxRetries int
+	inFlight   sync.Map // remote paths being uploaded or verified
 }
 
 // NewPipeline creates a new upload pipeline.
@@ -95,6 +97,44 @@ func (p *Pipeline) HealthCheck(ctx context.Context) error {
 	return p.backend.HealthCheck(ctx)
 }
 
+// Stat returns the newest stored backup for key, or os.ErrNotExist if there is none.
+// Uploads still in progress are ignored, since their remote file is incomplete.
+func (p *Pipeline) Stat(ctx context.Context, key string) (*storage.Entry, error) {
+	dir := rotationDir(key)
+	filename := path.Base(key)
+
+	// Also remember uploads that finish while listing: the listed size may be partial.
+	uploading := map[string]bool{}
+	p.inFlight.Range(func(remotePath, _ any) bool {
+		uploading[remotePath.(string)] = true
+		return true
+	})
+	entries, err := p.backend.List(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+
+	var newest *storage.Entry
+	var newestTime time.Time
+	for _, e := range entries {
+		ts, name, ok := rotation.ParseName(e.Name)
+		if e.IsDir || !ok || name != filename {
+			continue
+		}
+		remotePath := path.Join(dir, e.Name)
+		if _, ok := p.inFlight.Load(remotePath); ok || uploading[remotePath] {
+			continue
+		}
+		if newest == nil || ts.After(newestTime) {
+			newest, newestTime = &e, ts
+		}
+	}
+	if newest == nil {
+		return nil, os.ErrNotExist
+	}
+	return newest, nil
+}
+
 // processFullyImmediately: receive + hash + buffer + upload in parallel.
 // On disconnect, resume from buffer offset. On verification failure, re-upload from buffer (once).
 func (p *Pipeline) processFullyImmediately(ctx context.Context, key string, keyCfg *config.KeyConfig, body reader.UploadReader, meta UploadMetadata) (*UploadResult, error) {
@@ -111,6 +151,8 @@ func (p *Pipeline) processFullyComplete(ctx context.Context, key string, keyCfg 
 // On disconnect, retry from sliding window if offset is available. On verification failure, return error.
 func (p *Pipeline) processOff(ctx context.Context, key string, keyCfg *config.KeyConfig, body reader.UploadReader, meta UploadMetadata) (*UploadResult, error) {
 	remotePath := generateStoragePath(key)
+	p.inFlight.Store(remotePath, struct{}{})
+	defer p.inFlight.Delete(remotePath)
 	hashingBody := newHashingUploadReader(body)
 	if err := p.backend.Upload(ctx, remotePath, hashingBody, meta.ContentLength); err != nil {
 		p.removeFailedUpload(ctx, remotePath)
@@ -261,6 +303,8 @@ func (p *Pipeline) processBuffered(ctx context.Context, key string, keyCfg *conf
 	}
 
 	remotePath := generateStoragePath(key)
+	p.inFlight.Store(remotePath, struct{}{})
+	defer p.inFlight.Delete(remotePath)
 	size := body.Size()
 	if meta.ContentLength >= 0 && meta.ContentLength > size {
 		size = meta.ContentLength

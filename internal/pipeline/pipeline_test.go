@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path"
 	"strings"
 	"testing"
 
@@ -70,7 +72,15 @@ func (b *fakeBackend) Delete(ctx context.Context, p string) error {
 	return nil
 }
 
-func (b *fakeBackend) List(context.Context, string) ([]storage.Entry, error) { return nil, nil }
+func (b *fakeBackend) List(_ context.Context, dir string) ([]storage.Entry, error) {
+	var entries []storage.Entry
+	for p, data := range b.files {
+		if path.Dir(p) == dir {
+			entries = append(entries, storage.Entry{Name: path.Base(p), Size: int64(len(data))})
+		}
+	}
+	return entries, nil
+}
 
 func (b *fakeBackend) RemoteSize(_ context.Context, p string) (int64, error) {
 	return int64(len(b.files[p])), nil
@@ -137,4 +147,36 @@ func TestProcessRemovesFailedUpload(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStat(t *testing.T) {
+	backend := &fakeBackend{files: map[string][]byte{
+		"db/20260101T000000Z_a_b.bin": []byte("1"),
+		"db/20260103T000000Z_a_b.bin": []byte("333"),
+		"db/20260102T000000Z_a_b.bin": []byte("22"),
+		"db/20260104T000000Z_b.bin":   []byte("4444"),
+		"db/a_b.bin":                  []byte("55555"),
+	}}
+	p := NewPipeline(&config.Config{}, nil, backend, rotation.NewManager())
+
+	check := func(key, want string) {
+		t.Helper()
+		entry, err := p.Stat(t.Context(), key)
+		if want == "" {
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Stat(%q) = %v, %v, want os.ErrNotExist", key, entry, err)
+			}
+			return
+		}
+		if err != nil || entry.Name != want {
+			t.Fatalf("Stat(%q) = %v, %v, want %s", key, entry, err, want)
+		}
+	}
+	check("db/a_b.bin", "20260103T000000Z_a_b.bin")
+	check("db/missing", "")
+
+	p.inFlight.Store("db/20260103T000000Z_a_b.bin", struct{}{})
+	check("db/a_b.bin", "20260102T000000Z_a_b.bin")
+	p.inFlight.Store("db/20260104T000000Z_b.bin", struct{}{})
+	check("db/b.bin", "")
 }

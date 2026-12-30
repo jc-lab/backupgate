@@ -8,6 +8,7 @@ key(path) 단위로 인증, 버퍼링, 무결성 검증, rotation 정책을 분�
 - HTTP `POST /{key}` 업로드
 - S3 호환 단일 객체 `PUT /{key}` 업로드
 - S3 multipart upload (`FULLY_COMPLETE` 모드)
+- S3 `HEAD /{key}` 객체 확인
 - Basic Auth 및 AWS Signature V4 인증
 - inline/file/htpasswd/external 인증 provider
 - SHA256 header 검증, MD5 ETag 응답, 원격 다운로드 기반 재검증
@@ -149,6 +150,8 @@ aws --endpoint-url http://localhost:9000 s3 cp backup.tar.zst s3://backupgate/db
 ```
 
 단일 포트 header mode에서는 `Authorization: AWS4-HMAC-SHA256 ...` 요청은 S3로, 그 외 요청은 HTTP API로 라우팅됩니다.
+
+`HEAD` 요청은 같은 key로 저장된 가장 최근 백업의 크기(`Content-Length`)와 수정 시각(`Last-Modified`)을 반환하며, 없으면 404를 반환합니다. 업로드가 진행 중인 파일은 제외됩니다. 원본 MD5를 보관하지 않으므로 `ETag`는 포함되지 않습니다. 객체 다운로드(`GET`)와 bucket 단위 `HEAD`는 지원하지 않습니다.
 
 bucket location 요청은 호환성을 위해 dummy location을 반환합니다.
 
