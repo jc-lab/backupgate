@@ -55,6 +55,11 @@ func (s *S3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if bucket, object, _ := strings.Cut(areq.Key, "/"); r.Method == http.MethodHead && bucket != "" && object == "" {
+		s.headBucket(areq, w, bucket)
+		return
+	}
+
 	chain, ok := s.handler.authChain(areq.Key)
 	if !ok {
 		writeS3Error(w, http.StatusBadRequest, "InvalidRequest", "no auth chain for key")
@@ -100,12 +105,35 @@ func (s *S3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, object, _ := strings.Cut(areq.Key, "/"); r.Method == http.MethodHead && object != "" {
+	if r.Method == http.MethodHead {
 		s.headObject(areq, w)
 		return
 	}
 
 	writeS3Error(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "only PUT and HEAD are supported for objects")
+}
+
+// headBucket handles S3 HEAD bucket. A bucket is only the first segment of a key,
+// so it exists if uploads below it are configured, and it is accessible to any
+// user of such a key. The storage is not consulted.
+func (s *S3Handler) headBucket(areq *AwsRequest, w http.ResponseWriter, bucket string) {
+	chains := s.handler.bucketAuthChains(bucket)
+	if len(chains) == 0 {
+		writeS3Error(w, http.StatusNotFound, "NoSuchBucket", "unknown bucket")
+		return
+	}
+	var username string
+	var err error
+	for _, chain := range chains {
+		if username, err = areq.Authenticate(chain); err == nil {
+			requestmeta.SetUser(areq.Context(), username)
+			s.logAuthenticated(areq.Context(), areq.Key, username, "s3")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+	}
+	s.logAuthFailure(areq.Context(), areq.Key, username, "s3", err)
+	writeS3Error(w, http.StatusForbidden, "SignatureDoesNotMatch", err.Error())
 }
 
 // headObject handles S3 HEAD object, describing the newest backup of the key.

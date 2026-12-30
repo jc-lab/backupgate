@@ -92,6 +92,21 @@ func (h *Handler) authChain(key string) (*auth.Chain, bool) {
 	return chain, ok
 }
 
+// bucketAuthChains returns the auth chains of all keys that apply to bucket or
+// to anything below it.
+func (h *Handler) bucketAuthChains(bucket string) []*auth.Chain {
+	var chains []*auth.Chain
+	if chain, ok := h.authChain(bucket); ok {
+		chains = append(chains, chain)
+	}
+	for key, chain := range h.auths {
+		if strings.HasPrefix(key, bucket+"/") {
+			chains = append(chains, chain)
+		}
+	}
+	return chains
+}
+
 // acquireKeyLock acquires a per-key mutex to serialize concurrent uploads.
 func (h *Handler) acquireKeyLock(key string) *sync.Mutex {
 	val, _ := h.keyMu.LoadOrStore(key, &sync.Mutex{})

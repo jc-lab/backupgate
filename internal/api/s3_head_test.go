@@ -83,7 +83,6 @@ func TestS3HeadObject(t *testing.T) {
 		{name: "path escaping the key", method: http.MethodHead, target: "/bucket/../other/file", want: http.StatusNotFound},
 		{name: "storage error", method: http.MethodHead, target: "/bucket/db/file", listErr: errors.New("down"), want: http.StatusInternalServerError},
 		{name: "wrong secret", method: http.MethodHead, target: "/bucket/db/file", secret: "bad", want: http.StatusForbidden},
-		{name: "bucket", method: http.MethodHead, target: "/bucket", want: http.StatusMethodNotAllowed},
 		{name: "get", method: http.MethodGet, target: "/bucket/db/file", want: http.StatusMethodNotAllowed},
 	}
 	for _, tt := range tests {
@@ -115,6 +114,43 @@ func TestS3HeadObject(t *testing.T) {
 			}
 			if rec.Body.Len() != 0 {
 				t.Errorf("HEAD response has a body: %q", rec.Body)
+			}
+		})
+	}
+}
+
+func TestS3HeadBucket(t *testing.T) {
+	newChain := func(username string) *auth.Chain {
+		return auth.NewChain(auth.NewInlineProvider([]struct{ Username, Password string }{{username, "secret"}}))
+	}
+	tests := []struct {
+		name, method, target, secret string
+		auths                        map[string]*auth.Chain
+		want                         int
+	}{
+		{name: "configured bucket", target: "/bucket", auths: map[string]*auth.Chain{"bucket": newChain("user")}, want: http.StatusOK},
+		{name: "trailing slash", target: "/bucket/", auths: map[string]*auth.Chain{"bucket": newChain("user")}, want: http.StatusOK},
+		{name: "only a key below", target: "/bucket", auths: map[string]*auth.Chain{"bucket/db": newChain("user")}, want: http.StatusOK},
+		{name: "one of several keys below", target: "/bucket", auths: map[string]*auth.Chain{"default": newChain("a"), "bucket/x": newChain("b"), "bucket/y": newChain("user")}, want: http.StatusOK},
+		{name: "default key", target: "/bucket", auths: map[string]*auth.Chain{"default": newChain("user")}, want: http.StatusOK},
+		{name: "unknown bucket", target: "/bucket", auths: map[string]*auth.Chain{"bucket2/db": newChain("user")}, want: http.StatusNotFound},
+		{name: "user of another bucket", target: "/bucket", auths: map[string]*auth.Chain{"bucket/db": newChain("a"), "other": newChain("user")}, want: http.StatusForbidden},
+		{name: "wrong secret", target: "/bucket", secret: "bad", auths: map[string]*auth.Chain{"bucket": newChain("user")}, want: http.StatusForbidden},
+		{name: "get", method: http.MethodGet, target: "/bucket", auths: map[string]*auth.Chain{"default": newChain("user")}, want: http.StatusMethodNotAllowed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.method == "" {
+				tt.method = http.MethodHead
+			}
+			if tt.secret == "" {
+				tt.secret = "secret"
+			}
+			cfg := &config.Config{Keys: map[string]config.KeyConfig{"default": {}}}
+			rec := httptest.NewRecorder()
+			NewHandler(cfg, nil, tt.auths).HandleS3(rec, signedRequest(tt.method, tt.target, tt.secret))
+			if rec.Code != tt.want {
+				t.Fatalf("status = %d, want %d", rec.Code, tt.want)
 			}
 		})
 	}

@@ -151,7 +151,9 @@ aws --endpoint-url http://localhost:9000 s3 cp backup.tar.zst s3://backupgate/db
 
 단일 포트 header mode에서는 `Authorization: AWS4-HMAC-SHA256 ...` 요청은 S3로, 그 외 요청은 HTTP API로 라우팅됩니다.
 
-`HEAD` 요청은 같은 key로 저장된 가장 최근 백업의 크기(`Content-Length`)와 수정 시각(`Last-Modified`)을 반환하며, 없으면 404를 반환합니다. 업로드가 진행 중인 파일은 제외됩니다. `ETag`는 업로드 응답과 같은 MD5이며, 메타 파일이 없는 백업에는 포함되지 않습니다. 객체 다운로드(`GET`)와 bucket 단위 `HEAD`는 지원하지 않습니다.
+`HEAD` 요청은 같은 key로 저장된 가장 최근 백업의 크기(`Content-Length`)와 수정 시각(`Last-Modified`)을 반환하며, 없으면 404를 반환합니다. 업로드가 진행 중인 파일은 제외됩니다. `ETag`는 업로드 응답과 같은 MD5이며, 메타 파일이 없는 백업에는 포함되지 않습니다. 객체 다운로드(`GET`)는 지원하지 않습니다.
+
+bucket은 key의 첫 번째 경로입니다. bucket 단위 `HEAD`는 그 bucket이나 하위 key가 설정되어 있고 해당 key의 인증 정보로 서명했으면 200을 반환합니다. `default` key가 있으면 모든 bucket이 존재하는 것으로 봅니다. 설정에 없는 bucket은 404, 인증 실패는 403입니다. 원격 스토리지에 디렉터리가 있는지는 확인하지 않습니다.
 
 bucket location 요청은 호환성을 위해 dummy location을 반환합니다.
 
