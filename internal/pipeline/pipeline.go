@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"log/slog"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -111,10 +113,12 @@ func (p *Pipeline) processOff(ctx context.Context, key string, keyCfg *config.Ke
 	remotePath := generateStoragePath(key)
 	hashingBody := newHashingUploadReader(body)
 	if err := p.backend.Upload(ctx, remotePath, hashingBody, meta.ContentLength); err != nil {
+		p.removeFailedUpload(ctx, remotePath)
 		return nil, err
 	}
 	sha := hashingBody.SHA256()
 	if meta.ExpectedSHA256 != "" && !strings.EqualFold(meta.ExpectedSHA256, sha) {
+		p.removeFailedUpload(ctx, remotePath)
 		return nil, fmt.Errorf("%w: expected %s, got %s", ErrVerificationFailed, meta.ExpectedSHA256, sha)
 	}
 
@@ -187,6 +191,8 @@ func (p *Pipeline) uploadWithRetry(ctx context.Context, remotePath string, r rea
 
 // verifyAndRetransmit verifies the upload and retransmits from buffer if hash mismatches.
 // Only applicable when verification is enabled and buffer is available.
+// The remote file is removed once its content is known to be bad. It is kept when
+// verification could not read it back, because the file itself may be intact.
 func (p *Pipeline) verifyAndRetransmit(ctx context.Context, remotePath string, expectedHash string, r reader.UploadReader, size int64) (bool, error) {
 	if expectedHash == "" {
 		return false, nil
@@ -199,15 +205,35 @@ func (p *Pipeline) verifyAndRetransmit(ctx context.Context, remotePath string, e
 	}
 
 	if _, ok := r.(io.Seeker); !ok {
+		p.removeFailedUpload(ctx, remotePath)
 		return false, ErrVerificationFailed
 	}
 	if err := p.backend.Upload(ctx, remotePath, r, size); err != nil {
+		p.removeFailedUpload(ctx, remotePath)
 		return false, fmt.Errorf("retransmitting after verification failure: %w", err)
 	}
 	if err := verifier.Verify(ctx, remotePath, expectedHash); err != nil {
+		if errors.Is(err, ErrVerificationFailed) {
+			p.removeFailedUpload(ctx, remotePath)
+		}
 		return false, err
 	}
 	return true, nil
+}
+
+// removeFailedUpload deletes the partial or corrupt file left by a failed upload,
+// so that it is not mistaken for a backup or counted by rotation.
+// It is best effort: failures are logged and the upload error stays the reported one.
+func (p *Pipeline) removeFailedUpload(ctx context.Context, remotePath string) {
+	// The request may already be canceled, which is a common reason for the failure.
+	err := p.backend.Delete(context.WithoutCancel(ctx), remotePath)
+	switch {
+	case err == nil:
+		slog.Info("removed failed upload", "path", remotePath)
+	case errors.Is(err, os.ErrNotExist):
+	default:
+		slog.Warn("failed to remove failed upload", "path", remotePath, "error", err)
+	}
 }
 
 // applyRotation runs the rotation policy after a successful upload.
@@ -240,6 +266,7 @@ func (p *Pipeline) processBuffered(ctx context.Context, key string, keyCfg *conf
 		size = meta.ContentLength
 	}
 	if err := p.uploadWithRetry(ctx, remotePath, body, size); err != nil {
+		p.removeFailedUpload(ctx, remotePath)
 		return nil, err
 	}
 
